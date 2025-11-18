@@ -9,6 +9,7 @@ import logging
 import os
 import sys
 import typing
+import importlib
 from abc import abstractmethod
 from typing import Any, Generic, Optional, TypeAlias, TypeVar, Union
 from typing_extensions import override
@@ -363,11 +364,30 @@ def create_cache(
             cache_cls = getattr(torch._inductor.fb.remote_cache, fb_cache_cls)
             return cache_cls(key)
         else:
-            this_module = sys.modules[__name__]
-
-            cache_cls = getattr(this_module, oss_cache_cls)
-            return cache_cls(key)
-
+            custom_remote_cache_key = "TORCHINDUCTOR_REMOTE_CACHE_CLASS"
+            custom_remote_cache_value = os.environ.get(custom_remote_cache_key)
+            if custom_remote_cache_value is not None:
+                custom_remote_cache_components = custom_remote_cache_value.split(":", 1)
+                if len(custom_remote_cache_components) != 2:
+                    raise RuntimeError(f"Unable to parse '{custom_remote_cache_key}': '{custom_remote_cache_value}' not of form MODULE:CLASS")
+                custom_remote_cache_module = custom_remote_cache_components[0]
+                custom_remote_cache_class = custom_remote_cache_components[1]
+                try:
+                    cache_mdl = importlib.import_module(custom_remote_cache_module)
+                    if hasattr(cache_mdl, custom_remote_cache_class):
+                        cache_cls = getattr(cache_mdl, custom_remote_cache_class)
+                        base_cache_cls = getattr(sys.modules[__name__], "RemoteCache")
+                        if not any(c is base_cache_cls for c in cache_cls.mro()):
+                            raise RuntimeError(f"Unable to use '{cache_cls}' for remote cache: not of type {base_cache_cls}")
+                        return cache_cls(key)
+                    else:
+                        raise RuntimeError(f"Class '{custom_remote_cache_class}' not found in module '{custom_remote_cache_module}'.")
+                except ImportError:
+                    raise RuntimeError(f"Module '{custom_remote_cache_module}' not found.")
+            else:
+                this_module = sys.modules[__name__]
+                cache_cls = getattr(this_module, oss_cache_cls)
+                return cache_cls(key)
     except Exception:
         log.warning("Unable to create a remote cache", exc_info=True)
         return None
